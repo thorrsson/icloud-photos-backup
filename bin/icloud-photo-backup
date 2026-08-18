@@ -1,0 +1,276 @@
+#!/bin/bash
+
+set -euo pipefail
+
+readonly PROGRAM_NAME="icloud-photo-backup"
+readonly PROGRAM_VERSION="0.1.0"
+readonly TARGET_MARKER=".icloud-photo-backup-target"
+readonly STATE_DIRECTORY=".icloud-photo-backup"
+BACKUP_LOCK_DIR=""
+
+usage() {
+  cat <<'EOF'
+Usage:
+  icloud-photo-backup init DESTINATION
+  icloud-photo-backup backup [OPTIONS] DESTINATION
+  icloud-photo-backup check DESTINATION
+  icloud-photo-backup version
+
+Commands:
+  init       Mark an existing mounted directory as a backup target.
+  backup     Incrementally export the complete Photos library.
+  check      Validate the target and required software.
+  version    Print the program version.
+
+Backup options:
+  --library PATH  Use a specific .photoslibrary instead of the system library.
+  --dry-run       Show what would be exported without writing media.
+  --limit COUNT   Process at most COUNT Photos assets (useful for testing).
+  --verbose       Print detailed exporter output.
+  -h, --help      Show this help.
+
+The destination must already exist. Run "init" while the network volume is
+mounted; later backups refuse to run if the target marker is unavailable.
+EOF
+}
+
+fail() {
+  printf '%s: %s\n' "$PROGRAM_NAME" "$*" >&2
+  exit 1
+}
+
+cleanup_backup_lock() {
+  [[ -n "$BACKUP_LOCK_DIR" ]] || return
+  rm -f "$BACKUP_LOCK_DIR/pid"
+  rmdir "$BACKUP_LOCK_DIR" 2>/dev/null || true
+}
+
+require_macos() {
+  if [[ "${PHOTO_BACKUP_ALLOW_NON_MACOS:-0}" != "1" && "$(uname -s)" != "Darwin" ]]; then
+    fail "this tool must run on macOS"
+  fi
+}
+
+canonical_directory() {
+  local path="$1"
+  [[ -d "$path" ]] || fail "destination does not exist or is not a directory: $path"
+  (cd "$path" && pwd -P)
+}
+
+validate_destination() {
+  local destination="$1"
+  [[ "$destination" != "/" ]] || fail "refusing to use the filesystem root as a destination"
+  [[ -f "$destination/$TARGET_MARKER" ]] ||
+    fail "destination is not initialized (or its volume is not mounted): $destination"
+  [[ -w "$destination" ]] || fail "destination is not writable: $destination"
+}
+
+find_osxphotos() {
+  local executable="${OSXPHOTOS_BIN:-}"
+  if [[ -n "$executable" ]]; then
+    [[ -x "$executable" ]] || fail "OSXPHOTOS_BIN is not executable: $executable"
+  else
+    executable="$(command -v osxphotos || true)"
+    [[ -n "$executable" ]] ||
+      fail "osxphotos is required; run scripts/install-dependencies.sh"
+  fi
+  printf '%s\n' "$executable"
+}
+
+require_exiftool() {
+  command -v exiftool >/dev/null 2>&1 ||
+    fail "ExifTool is required for metadata sidecars; install it from https://exiftool.org/"
+}
+
+initialize_target() {
+  local destination
+  destination="$(canonical_directory "$1")"
+  [[ "$destination" != "/" ]] || fail "refusing to initialize the filesystem root"
+  [[ -w "$destination" ]] || fail "destination is not writable: $destination"
+
+  if [[ -e "$destination/$TARGET_MARKER" ]]; then
+    [[ -f "$destination/$TARGET_MARKER" ]] ||
+      fail "target marker exists but is not a regular file: $destination/$TARGET_MARKER"
+    printf 'Target is already initialized: %s\n' "$destination"
+    return
+  fi
+
+  local target_id
+  target_id="$(uuidgen 2>/dev/null || printf '%s-%s' "$(date -u +%Y%m%dT%H%M%SZ)" "$$")"
+  {
+    printf 'target_id=%s\n' "$target_id"
+    printf 'initialized_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } >"$destination/$TARGET_MARKER"
+  mkdir -p "$destination/$STATE_DIRECTORY/logs"
+  printf 'Initialized backup target: %s\n' "$destination"
+}
+
+check_target() {
+  local destination exporter
+  destination="$(canonical_directory "$1")"
+  validate_destination "$destination"
+  exporter="$(find_osxphotos)"
+  require_exiftool
+  "$exporter" --version
+  printf 'Target is ready: %s\n' "$destination"
+}
+
+run_backup() {
+  local library=""
+  local dry_run=0
+  local limit=""
+  local verbose=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --library)
+        [[ $# -ge 2 ]] || fail "--library requires a path"
+        library="$2"
+        shift 2
+        ;;
+      --dry-run)
+        dry_run=1
+        shift
+        ;;
+      --limit)
+        [[ $# -ge 2 ]] || fail "--limit requires a positive integer"
+        [[ "$2" =~ ^[1-9][0-9]*$ ]] || fail "--limit must be a positive integer"
+        limit="$2"
+        shift 2
+        ;;
+      --verbose)
+        verbose=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        fail "unknown option: $1"
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  [[ $# -eq 1 ]] || fail "backup requires exactly one destination"
+
+  local destination exporter state_dir lock_dir log_file
+  destination="$(canonical_directory "$1")"
+  validate_destination "$destination"
+  exporter="$(find_osxphotos)"
+  require_exiftool
+
+  if [[ -n "$library" ]]; then
+    [[ -d "$library" ]] || fail "Photos library does not exist: $library"
+    [[ "$library" == *.photoslibrary ]] || fail "Photos library must end in .photoslibrary"
+  fi
+
+  state_dir="$destination/$STATE_DIRECTORY"
+  lock_dir="$state_dir/run.lock"
+  mkdir -p "$state_dir/logs"
+  mkdir "$lock_dir" 2>/dev/null ||
+    fail "another backup may be running; remove stale lock if necessary: $lock_dir"
+  printf '%s\n' "$$" >"$lock_dir/pid"
+  BACKUP_LOCK_DIR="$lock_dir"
+  trap cleanup_backup_lock EXIT INT TERM HUP
+
+  log_file="$state_dir/logs/$(date -u +%Y%m%dT%H%M%SZ).log"
+  printf 'Backing up Photos to %s\n' "$destination"
+  local -a common_options=(
+    --update
+    --download-missing
+    --touch-file
+    --sidecar xmp
+    --sidecar json
+    --exiftool-merge-keywords
+    --exiftool-merge-persons
+    --favorite-rating
+    --ramdb
+    --checkpoint 250
+  )
+  [[ -z "$library" ]] || common_options+=(--library "$library")
+  [[ "$dry_run" -eq 0 ]] || common_options+=(--dry-run)
+  [[ -z "$limit" ]] || common_options+=(--limit "$limit")
+  [[ "$verbose" -eq 0 ]] || common_options+=(--verbose)
+
+  local -a date_command=(
+    "$exporter" export "$destination"
+    --directory "{created.year}/{created.mm}"
+    --exportdb "$state_dir/date-export.db"
+    --ignore-exportdb
+    --report "$state_dir/date-report.json"
+    "${common_options[@]}"
+  )
+  "${date_command[@]}" 2>&1 | tee "$log_file"
+
+  local album_destination="$destination/Albums"
+  mkdir -p "$album_destination"
+  local -a album_options=(
+    --download-missing
+    --sidecar xmp
+    --sidecar json
+    --exiftool-merge-keywords
+    --exiftool-merge-persons
+    --favorite-rating
+    --dry-run
+    --report "$state_dir/albums-report.json"
+    --ignore-exportdb
+  )
+  [[ -z "$library" ]] || album_options+=(--library "$library")
+  [[ -z "$limit" ]] || album_options+=(--limit "$limit")
+  [[ "$verbose" -eq 0 ]] || album_options+=(--verbose)
+  local -a album_command=(
+    "$exporter" export "$album_destination"
+    --directory "{folder_album}"
+    "${album_options[@]}"
+  )
+  "${album_command[@]}" 2>&1 | tee -a "$log_file"
+  local script_directory
+  script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)"
+  python3 "$script_directory/link-album-archive.py" \
+    "$destination" "$state_dir/date-report.json" "$state_dir/albums-report.json" \
+    2>&1 | tee -a "$log_file"
+  printf 'Backup completed. Log: %s\n' "$log_file"
+}
+
+main() {
+  require_macos
+  [[ $# -gt 0 ]] || {
+    usage
+    exit 2
+  }
+
+  local command="$1"
+  shift
+  case "$command" in
+    init)
+      [[ $# -eq 1 ]] || fail "init requires exactly one destination"
+      initialize_target "$1"
+      ;;
+    backup)
+      run_backup "$@"
+      ;;
+    check)
+      [[ $# -eq 1 ]] || fail "check requires exactly one destination"
+      check_target "$1"
+      ;;
+    version|--version)
+      printf '%s %s\n' "$PROGRAM_NAME" "$PROGRAM_VERSION"
+      ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      fail "unknown command: $command"
+      ;;
+  esac
+}
+
+main "$@"
