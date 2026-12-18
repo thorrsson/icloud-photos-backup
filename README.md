@@ -104,9 +104,11 @@ supports macOS birth times. SMB generally does; some NFS and other NAS
 configurations do not. JSON/XMP capture timestamps remain available regardless.
 
 Operational state and timestamped logs are stored under
-`DESTINATION/.icloud-photo-backup`. The target marker prevents a scheduled run
-from silently writing to the local disk when the intended mounted destination
-is unavailable.
+`DESTINATION/.icloud-photo-backup`. Backups print a progress heartbeat every 10
+seconds (set `PHOTO_BACKUP_PROGRESS_INTERVAL` to change the interval); pass
+`--verbose` for per-photo exporter output. The target marker prevents a
+scheduled run from silently writing to the local disk when the intended mounted
+destination is unavailable.
 
 ## Test
 

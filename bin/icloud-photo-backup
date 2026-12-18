@@ -82,6 +82,90 @@ require_exiftool() {
     fail "ExifTool is required for metadata sidecars; install it from https://exiftool.org/"
 }
 
+format_elapsed() {
+  local seconds="$1"
+  local hours=$((seconds / 3600))
+  local minutes=$(((seconds % 3600) / 60))
+  local secs=$((seconds % 60))
+  if [[ "$hours" -gt 0 ]]; then
+    printf '%dh %02dm %02ds' "$hours" "$minutes" "$secs"
+  else
+    printf '%dm %02ds' "$minutes" "$secs"
+  fi
+}
+
+monitor_progress() {
+  local pid="$1" label="$2" log_file="$3" start="$4"
+  local interval="${PHOTO_BACKUP_PROGRESS_INTERVAL:-10}"
+  local sleep_pid="" tick=0
+
+  trap '[[ -n "$sleep_pid" ]] && kill "$sleep_pid" 2>/dev/null; exit 0' TERM INT
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 1 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+    kill -0 "$pid" 2>/dev/null || break
+    tick=$((tick + 1))
+    [[ "$tick" -ge "$interval" ]] || continue
+    tick=0
+
+    local now elapsed current="" total="" pct="" progress_line=""
+    now="$(date +%H:%M:%S)"
+    elapsed="$(format_elapsed $((SECONDS - start)))"
+    if [[ -f "$log_file" ]]; then
+      progress_line="$(tail -n 200 "$log_file" 2>/dev/null |
+        grep -aE '^Exporting .*\([0-9]+/[0-9]+\)' | tail -n 1 | tr -d '\r' || true)"
+    fi
+    if [[ "$progress_line" =~ \(([0-9]+)/([0-9]+)\) ]]; then
+      current=$((10#${BASH_REMATCH[1]}))
+      total=$((10#${BASH_REMATCH[2]}))
+      pct="$(awk -v c="$current" -v t="$total" 'BEGIN { if (t > 0) printf "%.1f", (100 * c) / t; else printf "0.0" }')"
+      printf '[%s] %s: %d/%d photos processed (%.1f%%) - running %s\n' \
+        "$now" "$label" "$current" "$total" "$pct" "$elapsed" >&2
+    else
+      printf '[%s] %s: waiting for exporter (loading Photos library/export database) - running %s\n' \
+        "$now" "$label" "$elapsed" >&2
+    fi
+  done
+}
+
+run_export_with_progress() {
+  local label="$1" log_file="$2" show_output="$3"
+  shift 3
+  local start=$SECONDS
+  local interval="${PHOTO_BACKUP_PROGRESS_INTERVAL:-10}"
+  local status=0
+  local local_log
+  local_log="$(mktemp "${TMPDIR:-/tmp}/icloud-photo-backup-progress.XXXXXX")" ||
+    fail "could not create temporary progress log"
+
+  printf '[%s] Starting %s export (progress updates every %ss)\n' \
+    "$(date +%H:%M:%S)" "$label" "$interval"
+  if [[ "$show_output" -eq 1 ]]; then
+    (
+      export PYTHONUNBUFFERED=1
+      "$@" 2>&1 | tee -a "$log_file" "$local_log"
+    ) &
+  else
+    (
+      export PYTHONUNBUFFERED=1
+      "$@" 2>&1 | tee -a "$log_file" "$local_log" >/dev/null
+    ) &
+  fi
+  local pipeline_pid=$!
+  monitor_progress "$pipeline_pid" "$label" "$local_log" "$start"
+  wait "$pipeline_pid" || status=$?
+  printf '[%s] Finished %s export (%s elapsed, exit %d)\n' \
+    "$(date +%H:%M:%S)" "$label" "$(format_elapsed $((SECONDS - start)))" "$status"
+  if [[ "$status" -ne 0 && -s "$local_log" ]]; then
+    printf '%s\n' 'Last log lines:' >&2
+    tail -n 20 "$local_log" >&2 || true
+  fi
+  rm -f "$local_log"
+  return "$status"
+}
+
 initialize_target() {
   local destination
   destination="$(canonical_directory "$1")"
@@ -186,6 +270,7 @@ run_backup() {
   local -a common_options=(
     --update
     --download-missing
+    --not-shared
     --touch-file
     --sidecar xmp
     --sidecar json
@@ -194,11 +279,12 @@ run_backup() {
     --favorite-rating
     --ramdb
     --checkpoint 250
+    --verbose
+    --no-progress
   )
   [[ -z "$library" ]] || common_options+=(--library "$library")
   [[ "$dry_run" -eq 0 ]] || common_options+=(--dry-run)
   [[ -z "$limit" ]] || common_options+=(--limit "$limit")
-  [[ "$verbose" -eq 0 ]] || common_options+=(--verbose)
 
   local -a date_command=(
     "$exporter" export "$destination"
@@ -208,12 +294,13 @@ run_backup() {
     --report "$state_dir/date-report.json"
     "${common_options[@]}"
   )
-  "${date_command[@]}" 2>&1 | tee "$log_file"
+  run_export_with_progress "date archive" "$log_file" "$verbose" "${date_command[@]}"
 
   local album_destination="$destination/Albums"
   mkdir -p "$album_destination"
   local -a album_options=(
     --download-missing
+    --not-shared
     --sidecar xmp
     --sidecar json
     --exiftool-merge-keywords
@@ -222,16 +309,17 @@ run_backup() {
     --dry-run
     --report "$state_dir/albums-report.json"
     --ignore-exportdb
+    --verbose
+    --no-progress
   )
   [[ -z "$library" ]] || album_options+=(--library "$library")
   [[ -z "$limit" ]] || album_options+=(--limit "$limit")
-  [[ "$verbose" -eq 0 ]] || album_options+=(--verbose)
   local -a album_command=(
     "$exporter" export "$album_destination"
     --directory "{folder_album}"
     "${album_options[@]}"
   )
-  "${album_command[@]}" 2>&1 | tee -a "$log_file"
+  run_export_with_progress "album report" "$log_file" "$verbose" "${album_command[@]}"
   local script_directory
   script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)"
   python3 "$script_directory/link-album-archive.py" \
